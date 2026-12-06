@@ -66,7 +66,7 @@ const T=32,GW=64,GH=46,Z=1.15;
 let W,H;function rs(){W=cv.width=dk.width=innerWidth;H=cv.height=dk.height=innerHeight}addEventListener('resize',rs);rs();
 function rng(s){return()=>{s|=0;s=s+0x6D2B79F5|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
 /* ---------- world ---------- */
-let g,rid,objs,mons,deco,solid,blk,spawn,mapCv,seed;
+let g,rid,objs,mons,deco,flick,solid,blk,spawn,mapCv,seed;
 function build(sd){
  seed=sd;const R=rng(sd),ri=(a,b)=>a+Math.floor(R()*(b-a+1));
  g=new Uint8Array(GW*GH);rid=new Int16Array(GW*GH).fill(-1);objs=[];mons=[];deco=[];
@@ -97,6 +97,7 @@ function build(sd){
  for(let j=0;j<sr.h;j++)for(let i=0;i<sr.w;i++)np[(sr.y+j)*GW+sr.x+i]=1;
  const free=(x,y)=>x>0&&y>0&&x<GW-1&&y<GH-1&&!g[y*GW+x]&&!np[y*GW+x];
  const others=rooms.filter(r=>r!==sr);
+ {const cand=others.filter(r=>r.w>=5&&r.h>=5);flick=[];for(let n=0;n<2&&cand.length;n++){const r=cand.splice(ri(0,cand.length-1),1)[0];flick.push({r,ph:R()*8})}}
  // three water dispensers, spread apart
  let picks=[others[ri(0,others.length-1)]];
  while(picks.length<3){let best=null,bs=-1;others.forEach(r=>{const s=Math.min(...picks.map(p=>Math.hypot(p.x-r.x,p.y-r.y)));if(s>bs){bs=s;best=r}});picks.push(best)}
@@ -329,6 +330,9 @@ function cast(ox,oy,a,r){const c=Math.cos(a)||1e-9,s=Math.sin(a)||1e-9;let mx=ox
  const sx=c>0?1:-1,sy=s>0?1:-1,tdx=Math.abs(T/c),tdy=Math.abs(T/s);
  let tx=c>0?((mx+1)*T-ox)/c:(mx*T-ox)/c,ty=s>0?((my+1)*T-oy)/s:(my*T-oy)/s,d=0;
  while(d<r){if(tx<ty){d=tx;tx+=tdx;mx+=sx}else{d=ty;ty+=tdy;my+=sy}if(blk[my*GW+mx])return Math.min(r,d+3)}return r}
+function flk(f,t){const u=(t+f.ph)%8;
+ if(u<3)return 0;if(u<5.2)return(Math.sin(u*53)+Math.sin(u*29+f.ph)>.1)?(Math.sin(u*17)>.3?.55:1):0;
+ if(u<6.6)return 1;if(u<7)return Math.sin(u*61)>0?1:.4;return 0}
 const lit=[];
 function carve(x,y,a,cone,r,rays,al,tint){
  const pts=[];for(let i=0;i<=rays;i++){const an=a-cone+2*cone*i/rays;const d=cast(x,y,an,r);pts.push([x+Math.cos(an)*d,y+Math.sin(an)*d])}
@@ -357,6 +361,10 @@ function draw(now){
    for(const id in players){const p=players[id];if(!p.alive||!p.f||(p.seeker&&phase==='hide'))continue;
     carve(p.x,p.y,p.a,.6,430,320,1,p.seeker?'rgba(255,225,225,.1)':'rgba(255,238,190,.14)')}
    for(const m of mons){if(Math.abs(m.x-cxp)>W/Z/2+80||Math.abs(m.y-cyp)>H/Z/2+80)continue;carve(m.x,m.y,0,3.14,70,110,.42,'rgba(140,200,230,.07)')}
+   const gt=phase==='hide'?60-tm:480-tm;
+   for(const f of flick){const b=flk(f,gt);if(!b)continue;const r=f.r,x0=r.x*T-3,y0=r.y*T-3,x1=(r.x+r.w)*T+3,y1=(r.y+r.h)*T+3;
+    dx.fillStyle=`rgba(0,0,0,${.92*b})`;dx.fillRect(x0,y0,x1-x0,y1-y0);
+    lit.push({pts:[[x0,y0],[x1,y0],[x1,y1],[x0,y1]],x:(x0+x1)/2,y:(y0+y1)/2,r:Math.max(x1-x0,y1-y0)*.75,c:`rgba(205,230,255,${.08*b})`,cone:0})}
    const vp=[];for(let i=0;i<=2800;i++){const an=i/2800*6.2832,d=cast(cxp,cyp,an,620);vp.push([cxp+Math.cos(an)*d,cyp+Math.sin(an)*d])}
    dx.globalCompositeOperation='source-over';dx.fillStyle='#000';dx.beginPath();dx.rect(cxp-2000,cyp-2000,4000,4000);
    vp.forEach((q,i)=>i?dx.lineTo(q[0],q[1]):dx.moveTo(q[0],q[1]));dx.closePath();dx.fill('evenodd');
