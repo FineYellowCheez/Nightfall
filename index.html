@@ -496,9 +496,16 @@ function mkCode(){const a='ABCDEFGHJKMNPQRSTUVWXYZ';let s='';for(let i=0;i<4;i++
 function lobbyUI(code){$('#menu').hidden=true;$('#lobby').hidden=false;$('#code').textContent=code;renderRoster()}
 function renderRoster(){renderMaps();$('#roster').innerHTML=Object.entries(roster).map(([id,n])=>`<li>${n.replace(/[<>&]/g,'')}${id===myId?' (you)':''}${id==='host'?' - host':''}</li>`).join('');
  $('#startB').hidden=!isHost;$('#startB').disabled=Object.keys(roster).length<2;$('#st2').textContent=isHost?(Object.keys(roster).length<2?'You need at least two players.':''):'Waiting for the host to start.'}
+/* Connection settings. STUN finds your public address; TURN relays traffic when a direct link is blocked.
+   The relay below is a free public one. For guaranteed reliability, add your own TURN server to this list. */
+const ICE={iceServers:[
+ {urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'},{urls:'stun:global.stun.twilio.com:3478'},
+ {urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turns:openrelay.metered.ca:443?transport=tcp'],username:'openrelayproject',credential:'openrelayproject'}],
+ iceCandidatePoolSize:4},PO={config:ICE,debug:0};
 function hostRoom(){
- isHost=true;myName=$('#nm').value.trim()||'Host';const code=mkCode();peer=new Peer('nightfall-'+code);
+ isHost=true;myName=$('#nm').value.trim()||'Host';const code=mkCode();peer=new Peer('nightfall-'+code,PO);
  peer.on('open',()=>{myId='host';roster={host:myName};lobbyUI(code)});
+ peer.on('disconnected',()=>{try{peer.reconnect()}catch(e){}});
  peer.on('error',e=>{if(e.type==='unavailable-id')hostRoom();else st('Could not open a room ('+e.type+').')});
  peer.on('connection',c=>{
   c.on('open',()=>{if(Object.keys(roster).length>=5||phase!=='lobby'){c.send({t:'x',m:'That room is full or already playing.'});setTimeout(()=>c.close(),400);return}conns[c.peer]=c});
@@ -507,11 +514,18 @@ function hostRoom(){
 }
 function joinRoom(){
  const code=$('#cd').value.trim().toUpperCase();if(code.length!==4)return st('Enter the four letter code.');
- myName=$('#nm').value.trim()||'Player';st('Connecting...');peer=new Peer();
- peer.on('open',id=>{myId=id;hostConn=peer.connect('nightfall-'+code,{reliable:true});
-  hostConn.on('open',()=>{hostConn.send({t:'hi',n:myName});phase='lobby';lobbyUI(code)});
-  hostConn.on('data',onMsg);hostConn.on('close',()=>{if(phase!=='menu'){alert('The host left the room.');location.reload()}})});
- peer.on('error',e=>st(e.type==='peer-unavailable'?'No room with that code.':'Connection problem ('+e.type+').'));
+ myName=$('#nm').value.trim()||'Player';st('Connecting...');let tries=0,done=0;
+ const attempt=()=>{tries++;if(peer)try{peer.destroy()}catch(e){}peer=new Peer(PO);
+  const fail=m=>{if(done)return;if(tries<3){st('Retrying ('+tries+' of 3)...');attempt()}else st(m)};
+  const to=setTimeout(()=>fail('Could not reach the host. Check the code and that the host is still in the lobby, then try again.'),12000);
+  peer.on('open',id=>{myId=id;hostConn=peer.connect('nightfall-'+code,{reliable:true});
+   hostConn.on('open',()=>{done=1;clearTimeout(to);hostConn.send({t:'hi',n:myName});phase='lobby';lobbyUI(code)});
+   hostConn.on('data',onMsg);
+   hostConn.on('close',()=>{if(phase!=='menu'){alert('The host left the room.');location.reload()}});
+   hostConn.on('error',()=>{clearTimeout(to);fail('Connection error. Try again.')})});
+  peer.on('disconnected',()=>{try{peer.reconnect()}catch(e){}});
+  peer.on('error',e=>{clearTimeout(to);if(e.type==='peer-unavailable'){done=1;st('No room with that code.');return}fail('Connection problem ('+e.type+'). Try again.')})};
+ attempt();
 }
 function drop(id){delete conns[id];const wasIn=roster[id];delete roster[id];
  if(!wasIn)return;if(phase==='lobby'){bcast({t:'l',r:roster,m:mapSel})}
