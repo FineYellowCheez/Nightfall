@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Nightfall</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js" onerror="var s=document.createElement('script');s.src='https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js';document.head.appendChild(s)"></script>
+<script src="https://cdn.jsdelivr.net/npm/mqtt@5.3.4/dist/mqtt.min.js" onerror="var s=document.createElement('script');s.src='https://unpkg.com/mqtt@5.3.4/dist/mqtt.min.js';document.head.appendChild(s)"></script>
 <style>
 *{box-sizing:border-box}
 [hidden]{display:none!important}
@@ -25,6 +25,7 @@ button:hover{background:#363d39}button:disabled{background:#8d918a;cursor:defaul
 .keys{font-size:12px;line-height:1.5;margin-top:14px;color:#3d4440;border-top:1px solid #8d918a;padding-top:8px}
 #maps{display:flex;gap:6px;margin:6px 0 2px}#maps button{margin:0;flex:1;font-size:13px;padding:7px 4px;background:#a6aba2;color:#1b1f21;border:1px solid #1b1f21}#maps button.on,#maps button.on:disabled{background:#1b1f21;color:#e4e6df}#maps button:disabled{cursor:default}#mdesc{font-size:12px;color:#3d4440;min-height:32px;margin:4px 0 6px}
 #log{font-size:11px;line-height:1.4;color:#3d4440;margin-top:8px;max-height:110px;overflow:auto;white-space:pre-wrap;word-break:break-word;border-top:1px dashed #8d918a;padding-top:6px}#log:empty{display:none}#st{font-weight:700}
+#net{position:fixed;left:12px;top:12px;z-index:5;display:none;font-size:12px;color:#ffc27a;background:rgba(0,0,0,.65);border:1px solid #6a5535;padding:5px 9px;max-width:60vw}
 #hud{position:fixed;inset:0;pointer-events:none}
 #top{position:absolute;top:14px;left:50%;transform:translateX(-50%);text-align:center;text-shadow:0 0 6px #000}
 #heads{display:flex;gap:9px;justify-content:center;min-height:22px}
@@ -43,6 +44,7 @@ button:hover{background:#363d39}button:disabled{background:#8d918a;cursor:defaul
 #pr{position:absolute;bottom:62px;left:0;right:0;text-align:center;font-size:18px;color:#ff5a5a;text-shadow:0 0 6px #000}
 </style></head><body>
 <canvas id="c"></canvas>
+<div id="net"></div>
 <div id="hud" hidden>
  <div id="top"><div id="heads"></div><div id="clock"></div></div>
  <div id="fl" class="on"><svg width="58" height="24" viewBox="0 0 58 24"><path class="beam" d="M40 12 L58 2 L58 22Z" fill="#ffe9a8" opacity=".5"/><rect x="2" y="8" width="26" height="8" fill="#555" stroke="#000"/><path d="M28 5 L40 3 L40 21 L28 19Z" fill="#6a6a6a" stroke="#000"/><rect class="lens" x="39" y="4" width="3" height="16" fill="#333"/></svg><b id="fls">On</b><i>F</i></div>
@@ -489,8 +491,16 @@ function renderMaps(){$('#maps').innerHTML=MAPS.map((m,i)=>`<button data-i="${i}
 let phase='menu',tm=0,players={},myId='',isHost=false,peer,conns={},hostConn,roster={},myName='',frags=[],ripples=[],endT=0,shake=0,winner='';
 const keys={};let lastYell=-9e3,snapT=0,posT=0,hbT=0,hum;
 const seekerP=()=>Object.values(players).find(p=>p.seeker);
-const send=m=>{if(isHost)hostRecv(m,'host');else if(hostConn&&hostConn.open)hostConn.send(m)};
-function bcast(m){for(const id in conns)if(conns[id].open)conns[id].send(m);if(m.t!=='s')onMsg(m)}
+let mqs=[],tH='',tA='',hq=Date.now(),cn=Date.now(),askT=0,lastHost=Date.now();const lastSeen={};
+const r1=v=>Math.round(v*10)/10,r2=v=>Math.round(v*100)/100;
+const ss={get:k=>{try{return sessionStorage.getItem(k)}catch(e){return null}},set:(k,v)=>{try{sessionStorage.setItem(k,v)}catch(e){}}};
+const seenSet=new Set(),seenQ=[];
+function dup(k){if(seenSet.has(k))return true;seenSet.add(k);seenQ.push(k);if(seenQ.length>2500)seenSet.delete(seenQ.shift());return false}
+function pubAll(topic,obj,qos){const j=JSON.stringify(obj);for(const c of mqs)if(c.connected){try{c.publish(topic,j,{qos})}catch(e){}}}
+const send=m=>{if(isHost)hostRecv(m,'host');else pubAll(tH,{f:myId,n:cn++,m},m.t==='p'?0:1)};
+function pubA(m){m.q=hq++;pubAll(tA,m,m.t==='s'?0:1)}
+function bcast(m){if(isHost)pubA(m);if(m.t!=='s')onMsg(m)}
+const deadList=()=>Object.values(players).filter(q=>!q.alive).map(q=>[q.id,r1(q.x),r1(q.y)]);
 /* ---------- networking ---------- */
 const st=t=>$('#st').textContent=t;
 function mkCode(){const a='ABCDEFGHJKMNPQRSTUVWXYZ';let s='';for(let i=0;i<4;i++)s+=a[Math.random()*a.length|0];return s}
@@ -500,41 +510,72 @@ function renderRoster(){renderMaps();$('#roster').innerHTML=Object.entries(roste
 function log(m){console.log('[nightfall]',m);const e=$('#log');if(!e)return;const t=new Date().toLocaleTimeString([],{hour12:false});e.textContent+=(e.textContent?'\n':'')+t+'  '+m;e.scrollTop=e.scrollHeight}
 function netMissing(){const m='The networking library did not load. Check your internet connection or ad blocker, then reload the page.';st(m);log(m)}
 addEventListener('error',e=>log('Script error: '+e.message));addEventListener('unhandledrejection',e=>log('Error: '+(e.reason&&e.reason.message||e.reason)));
-/* Connection settings. STUN finds your public address; TURN relays traffic when a direct link is blocked.
-   The relay below is a free public one. For guaranteed reliability, add your own TURN server to this list. */
-const ICE={iceServers:[
- {urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'},{urls:'stun:global.stun.twilio.com:3478'},
- {urls:['turn:openrelay.metered.ca:80','turn:openrelay.metered.ca:443','turns:openrelay.metered.ca:443?transport=tcp'],username:'openrelayproject',credential:'openrelayproject'}],
- iceCandidatePoolSize:4},PO={config:ICE,debug:0};
+/* Game traffic goes through several public MQTT relays AT ONCE over secure WebSockets (normal web traffic).
+   Every message is sent on every relay and duplicates are dropped, so if one relay fails the game carries on
+   through the others. Add or replace relays in this list. */
+const BROKERS=window.NF_BROKERS||['wss://broker.emqx.io:8084/mqtt','wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081','wss://mqtt.eclipseprojects.io:443/mqtt'];
+const setTopics=code=>{tH='nightfall-v1/'+code+'/h';tA='nightfall-v1/'+code+'/a'};
+const rl={};function rlog(i,m){const n=Date.now();if(n-(rl[i]||0)<10000)return;rl[i]=n;log('Relay '+(i+1)+': '+m)}
+const rnd=()=>Math.random().toString(36).slice(2,8);
 function hostRoom(){
- if(typeof Peer==='undefined')return netMissing();
- isHost=true;myName=$('#nm').value.trim()||'Host';const code=mkCode();log('Opening room...');peer=new Peer('nightfall-'+code,PO);
- peer.on('open',()=>{myId='host';roster={host:myName};log('Room open: '+code);lobbyUI(code)});
- peer.on('disconnected',()=>{try{peer.reconnect()}catch(e){}});
- peer.on('error',e=>{if(e.type==='unavailable-id')hostRoom();else{st('Could not open a room: '+e.type+'.');log('Host error: '+e.type+' '+(e.message||''))}});
- peer.on('connection',c=>{log('Incoming connection '+c.peer);
-  c.on('open',()=>{if(Object.keys(roster).length>=5||phase!=='lobby'){c.send({t:'x',m:'That room is full or already playing.'});setTimeout(()=>c.close(),400);return}conns[c.peer]=c});
-  c.on('data',d=>hostRecv(d,c.peer));c.on('close',()=>drop(c.peer));c.on('error',()=>drop(c.peer))});
- phase='lobby';
+ if(typeof mqtt==='undefined')return netMissing();
+ isHost=true;myId='host';myName=$('#nm').value.trim()||'Host';ss.set('nfName',myName);const code=mkCode();setTopics(code);phase='lobby';mqs=[];roster={host:myName};
+ log('Opening room '+code+'...');let opened=0;
+ const to=setTimeout(()=>{if(!opened){st('Could not reach any relay server. Check your internet connection, or whether your network blocks WebSockets.');log('No relay reachable yet. Still trying...')}},12000);
+ BROKERS.forEach((url,idx)=>{
+  const c=mqtt.connect(url,{clientId:'nfh_'+code+'_'+idx+'_'+rnd(),connectTimeout:7000,keepalive:20,reconnectPeriod:2000});mqs.push(c);
+  c.on('connect',()=>{c.subscribe(tH,{qos:1},err=>{if(err){rlog(idx,'subscribe failed');return}
+   log('Relay '+(idx+1)+' ready.');if(!opened){opened=1;clearTimeout(to);st('');lobbyUI(code)}})});
+  c.on('message',(t,pl)=>onHostMsg(pl));
+  c.on('error',e=>rlog(idx,(e&&e.message)||e));
+  c.on('offline',()=>rlog(idx,'offline, retrying'))});
 }
+function onHostMsg(pl){let d;try{d=JSON.parse(pl.toString())}catch(e){return}
+ if(!d||!d.m||!d.f||d.f==='host'||dup(d.f+':'+d.n))return;const id=d.f,m=d.m;lastSeen[id]=Date.now();
+ if(m.t==='hb')return;
+ if(m.t==='bye'){drop(id);return}
+ if(m.t==='hi'){
+  if(players[id]&&(phase==='hide'||phase==='seek')){
+   roster[id]=roster[id]||String(m.n).slice(0,14);
+   pubA({t:'go',sd:seed,sk:(seekerP()||{}).id,r:roster,mp:mapType,to:id,ph:phase,tm:r1(tm),dead:deadList()});return}
+  if(!roster[id]&&(Object.keys(roster).length>=5||phase!=='lobby')){pubA({t:'x',m:'That room is full or already playing.',to:id});return}
+  roster[id]=String(m.n).slice(0,14);bcast({t:'l',r:roster,m:mapSel});return}
+ hostRecv(m,id)}
 function joinRoom(){
- if(typeof Peer==='undefined')return netMissing();
+ if(typeof mqtt==='undefined')return netMissing();
  const code=$('#cd').value.trim().toUpperCase();if(code.length!==4){st('Enter the four letter code.');return}
- myName=$('#nm').value.trim()||'Player';st('Connecting...');log('Joining room '+code);let tries=0,done=0;
- const attempt=()=>{tries++;log('Attempt '+tries+' of 3');if(peer)try{peer.destroy()}catch(e){}peer=new Peer(PO);
-  const fail=m=>{if(done)return;log(m);if(tries<3){st('Retrying ('+tries+' of 3)...');attempt()}else st(m+' See the log below.')};
-  const to=setTimeout(()=>fail('Timed out waiting for the host (12 seconds).'),12000);
-  peer.on('open',id=>{myId=id;log('Reached the signalling server. Calling the host...');hostConn=peer.connect('nightfall-'+code,{reliable:true});
-   setTimeout(()=>{const pc=hostConn&&hostConn.peerConnection;if(pc)pc.oniceconnectionstatechange=()=>{log('Network path: '+pc.iceConnectionState);if(pc.iceConnectionState==='failed'){clearTimeout(to);fail('Direct link and relay both failed.')}}},300);
-   hostConn.on('open',()=>{done=1;clearTimeout(to);log('Connected to the host.');hostConn.send({t:'hi',n:myName});phase='lobby';lobbyUI(code)});
-   hostConn.on('data',onMsg);
-   hostConn.on('close',()=>{log('Connection to the host closed.');if(phase!=='menu'){alert('The host left the room.');location.reload()}});
-   hostConn.on('error',e=>{clearTimeout(to);fail('Connection error: '+(e&&e.message||e))})});
-  peer.on('disconnected',()=>{log('Lost the signalling server, reconnecting...');try{peer.reconnect()}catch(e){}});
-  peer.on('error',e=>{clearTimeout(to);log('Error: '+e.type+' '+(e.message||''));if(e.type==='peer-unavailable'){done=1;st('No room with that code.');return}fail('Connection problem ('+e.type+').')})};
- attempt();
+ isHost=false;myName=$('#nm').value.trim()||'Player';myId=(ss.get('nfCode')===code&&ss.get('nfId'))||('p'+rnd()+rnd());setTopics(code);mqs=[];
+ st('Connecting...');log('Joining room '+code+'...');let won=0,conn=0;const his=[];
+ const to=setTimeout(()=>{if(won)return;his.forEach(clearInterval);mqs.forEach(o=>{try{o.end(true)}catch(e){}});mqs=[];
+  st(conn?'Reached the relay, but no room answered to that code. Check the code and that the host is still waiting in the lobby.':'Could not reach any relay server. Check your internet connection, or whether your network blocks WebSockets.');
+  log('Gave up after 15 seconds. Relays reached: '+conn)},15000);
+ const onRelay=pl=>{let d;try{d=JSON.parse(pl.toString())}catch(e){return}if(!d||(d.to&&d.to!==myId))return;
+  if(d.q!==undefined&&dup('q'+d.q))return;lastHost=Date.now();
+  if(!won){
+   if(d.t==='x'){won=1;clearTimeout(to);his.forEach(clearInterval);mqs.forEach(o=>{try{o.end()}catch(e){}});mqs=[];st(d.m);return}
+   if((d.t==='l'&&d.r&&d.r[myId])||(d.t==='go'&&d.to===myId)){won=1;clearTimeout(to);his.forEach(clearInterval);
+    ss.set('nfCode',code);ss.set('nfId',myId);ss.set('nfName',myName);log('Joined the room.');if(d.t==='l'){phase='lobby';lobbyUI(code)}}
+   else return}
+  onMsg(d)};
+ BROKERS.forEach((url,idx)=>{
+  const c=mqtt.connect(url,{clientId:'nfp_'+myId+'_'+idx+'_'+rnd(),connectTimeout:8000,keepalive:20,reconnectPeriod:2000});mqs.push(c);
+  const hello=()=>{if(!won&&c.connected)c.publish(tH,JSON.stringify({f:myId,n:cn++,m:{t:'hi',n:myName}}),{qos:1})};
+  c.on('connect',()=>{conn++;c.subscribe(tA,{qos:1},err=>{if(err){rlog(idx,'subscribe failed');return}log('Relay '+(idx+1)+' reachable.');hello();if(!won)his.push(setInterval(hello,1500))})});
+  c.on('message',(t,pl)=>onRelay(pl));
+  c.on('error',e=>rlog(idx,(e&&e.message)||e));
+  c.on('offline',()=>rlog(idx,'offline, retrying'))});
 }
-function drop(id){delete conns[id];const wasIn=roster[id];delete roster[id];
+addEventListener('beforeunload',()=>{try{if(isHost)pubA({t:'hostgone'});else if(myId)pubAll(tH,{f:myId,n:cn++,m:{t:'bye'}},0)}catch(e){}});
+setInterval(()=>{const n=Date.now();
+ if(isHost){for(const id in roster)if(id!=='host'&&n-(lastSeen[id]||(lastSeen[id]=n))>25000){lastSeen[id]=n;drop(id)}
+  if(phase==='lobby'&&mqs.length)pubA({t:'l',r:roster,m:mapSel,lb:1})}
+ else if(myId&&mqs.length&&phase!=='menu')send({t:'hb'})},2000);
+setInterval(()=>{const n=Date.now(),e=$('#net');if(!e)return;let msg='';
+ if(phase!=='menu'&&mqs.length){const up=mqs.filter(c=>c.connected).length;
+  if(!up)msg='Offline. Reconnecting...';else if(!isHost&&n-lastHost>4000)msg=n-lastHost>45000?'The host seems to be gone. You can keep waiting for them to return.':'Connection unstable. Reconnecting...'}
+ if(e.textContent!==msg){e.textContent=msg;e.style.display=msg?'block':'none'}},1000);
+try{const sc=ss.get('nfCode');if(sc)$('#cd').value=sc;const sn=ss.get('nfName');if(sn)$('#nm').value=sn}catch(e){}
+function drop(id){const wasIn=roster[id];delete roster[id];
  if(!wasIn)return;if(phase==='lobby'){bcast({t:'l',r:roster,m:mapSel})}
  else{const p=players[id];if(p&&p.alive){p.alive=false;p.gone=1;if(p.seeker)endGame('hiders');else{bcast({t:'d',id,x:p.x,y:p.y,q:1});chkEnd()}}}}
 function hostRecv(d,id){
@@ -553,16 +594,27 @@ function startHost(){
  bcast({t:'go',sd:Math.random()*1e9|0,sk:ids[Math.random()*ids.length|0],r:roster,mp:mapSel});
 }
 function onMsg(d){
- if(d.t==='l'){roster=d.r;mapSel=d.m|0;if(phase==='lobby')renderRoster()}
+ if(d.t==='l'){roster=d.r;mapSel=d.m|0;if(d.lb&&(phase==='end'||phase==='hide'||phase==='seek'))onMsg({t:'back'});else if(phase==='lobby')renderRoster()}
  else if(d.t==='x'){alert(d.m);location.reload()}
+ else if(d.t==='hostgone'){alert('The host left the room.');location.reload()}
  else if(d.t==='go'){
   build(d.sd,d.mp|0);roster=d.r;mapSel=d.mp|0;players={};let i=0;
   for(const id in roster){const sk=id===d.sk;const a=i++*1.256;
    players[id]={id,name:roster[id],seeker:sk,alive:true,f:1,a:0,x:spawn.x+(sk?0:Math.cos(a)*26),y:spawn.y+(sk?0:Math.sin(a)*26)};players[id].tx=players[id].x;players[id].ty=players[id].y}
-  frags=[];ripples=[];phase='hide';tm=60;$('#ui').hidden=true;$('#hud').hidden=false;audio();
-  const me=players[myId];banner((me.seeker?'You are the seeker. Wait for the hiders to scatter.':'You are hiding. The seeker comes in 60 seconds.')+' ('+MAPS[mapSel][0]+')',6000);
-  $('#fl').classList.add('on');$('#fls').textContent='On';heads()}
- else if(d.t==='s'){tm=d.tm;for(const id in d.p){const p=players[id];if(p&&id!==myId){p.tx=d.p[id][0];p.ty=d.p[id][1];p.a=d.p[id][2];p.f=d.p[id][3]}}}
+  frags=[];ripples=[];phase='hide';tm=60;$('#ui').hidden=true;$('#hud').hidden=false;audio();keepAwake();
+  const me=players[myId];if(!d.ph)banner((me.seeker?'You are the seeker. Wait for the hiders to scatter.':'You are hiding. The seeker comes in 60 seconds.')+' ('+MAPS[mapSel][0]+')',6000);
+  $('#fl').classList.add('on');$('#fls').textContent='On';
+  if(d.ph){phase=d.ph;tm=d.tm;for(const id in players)players[id].fresh=1;if(d.ph==='seek')seekAt=performance.now()-5000}
+  (d.dead||[]).forEach(([id,x,y])=>{const p=players[id];if(p){p.alive=false;p.f=0;burst(x,y)}});heads()}
+ else if(d.t==='s'){
+  if(d.ph==='seek'&&phase==='hide')onMsg({t:'ph',ph:'seek',tm:d.tm});
+  else if(d.ph==='end'&&(phase==='hide'||phase==='seek'))onMsg({t:'end',w:d.w});
+  else if(phase==='lobby'&&(d.ph==='hide'||d.ph==='seek')&&Date.now()-askT>1500){askT=Date.now();send({t:'hi',n:myName})}
+  if(phase==='hide'||phase==='seek'){tm=d.tm;
+   (d.dd||[]).forEach(([id,x,y])=>{const p=players[id];if(p&&p.alive)onMsg({t:'d',id,x,y})});
+   for(const id in d.p){const p=players[id];if(!p)continue;const a=d.p[id];
+    if(id!==myId){p.tx=a[0];p.ty=a[1];p.a=a[2];p.f=a[3];if(p.fresh){p.x=a[0];p.y=a[1];p.fresh=0}}
+    else if(p.fresh){p.x=p.tx=a[0];p.y=p.ty=a[1];p.fresh=0}}}}
  else if(d.t==='ph'){phase=d.ph;tm=d.tm;if(phase==='seek'){seekAt=performance.now();const s=seekerP();if(s){s.x=s.tx=spawn.x;s.y=s.ty=spawn.y}banner(players[myId].seeker?'Find them all.':'The seeker is in the building.',4500);thump(.5)}}
  else if(d.t==='y'){const p=players[d.id];ripples.push({x:d.x,y:d.y,t:performance.now()});const v=players[myId];yellSnd(Math.hypot(d.x-v.x,d.y-v.y),d.x-v.x,p&&p.seeker)}
  else if(d.t==='d'){const p=players[d.id];if(p){p.alive=false;p.f=0}burst(d.x,d.y);crash();shake=.35;heads();
@@ -601,18 +653,19 @@ function step(dt){
  if(phase==='end'||phase==='hide'||phase==='seek'){
   for(const f of frags){f.t+=dt;if(f.t<.9){f.x+=f.vx*dt;f.y+=f.vy*dt;f.vx*=.9;f.vy*=.9;f.a+=f.va*dt;f.va*=.92}}
   shake=Math.max(0,shake-dt)}
+ if(isHost&&phase==='end'){snapT+=dt;if(snapT>.5){snapT=0;pubA({t:'s',tm:0,ph:'end',w:winner,p:{},dd:deadList()})}}
  if(phase!=='hide'&&phase!=='seek')return;
  tm-=dt;
  if(isHost){
   if(tm<=0){if(phase==='hide')bcast({t:'ph',ph:'seek',tm:420});else{endGame('hiders');return}}
-  snapT+=dt;if(snapT>.05){snapT=0;const p={};for(const id in players){const q=players[id];p[id]=id===myId?[q.x,q.y,q.a,q.f]:[q.tx,q.ty,q.a,q.f]}bcast({t:'s',tm,p})}}
+  snapT+=dt;if(snapT>.06){snapT=0;const p={};for(const id in players){const q=players[id];p[id]=id===myId?[r1(q.x),r1(q.y),r2(q.a),q.f]:[r1(q.tx),r1(q.ty),r2(q.a),q.f]}bcast({t:'s',tm:r1(tm),ph:phase,dd:deadList(),p})}}
  const me=players[myId];
  if(me&&me.alive&&(!me.seeker||phase==='seek')){
   let ix=(keys.KeyD||keys.ArrowRight?1:0)-(keys.KeyA||keys.ArrowLeft?1:0),iy=(keys.KeyS||keys.ArrowDown?1:0)-(keys.KeyW||keys.ArrowUp?1:0);
   if(ix||iy){const l=Math.hypot(ix,iy),sp=me.seeker?150:135;mv(me,ix/l*sp*dt,iy/l*sp*dt);
    let ta=Math.atan2(iy,ix),df=((ta-me.a+9.42)%6.283)-3.14;me.a+=df*Math.min(1,dt*10)}
   me.tx=me.x;me.ty=me.y;
-  posT+=dt;if(posT>.05){posT=0;if(!isHost)send({t:'p',x:me.x,y:me.y,a:me.a,f:me.f})}}
+  posT+=dt;if(posT>.06){posT=0;if(!isHost)send({t:'p',x:r1(me.x),y:r1(me.y),a:r2(me.a),f:me.f})}}
  for(const id in players){const p=players[id];if(id===myId)continue;
   if(isHost&&p.alive){}p.x+=(p.tx-p.x)*Math.min(1,dt*16);p.y+=(p.ty-p.y)*Math.min(1,dt*16)}
  if(isHost&&me){/* host's own entry is authoritative */}
@@ -699,6 +752,11 @@ function draw(now){
 }
 let last=performance.now();
 (function loop(n){const dt=Math.min(.05,(n-last)/1000);last=n;step(dt);draw(n);requestAnimationFrame(loop)})(last);
+/* Keeps the game running when this tab is in the background (a hidden tab pauses animation frames). */
+try{const wk=new Worker(URL.createObjectURL(new Blob(['setInterval(()=>postMessage(1),50)'],{type:'text/javascript'})));
+ wk.onmessage=()=>{if(document.hidden){const n=performance.now(),dt=Math.min(.1,(n-last)/1000);last=n;step(dt)}}}catch(e){}
+let wl=null;async function keepAwake(){try{if('wakeLock' in navigator&&!wl){wl=await navigator.wakeLock.request('screen');wl.addEventListener('release',()=>{wl=null})}}catch(e){}}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&(phase==='hide'||phase==='seek'))keepAwake()});
 $('#hostB').onclick=hostRoom;$('#joinB').onclick=joinRoom;$('#startB').onclick=startHost;
 $('#cd').oninput=e=>e.target.value=e.target.value.toUpperCase();
 </script></body></html>
